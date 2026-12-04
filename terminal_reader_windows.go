@@ -22,8 +22,12 @@ import (
 const emptyWakeBackoff = 10 * time.Millisecond
 
 // streamData sends data from the input stream to the event channel.
-func (d *TerminalReader) streamData(ctx context.Context, readc chan []byte) error {
-	cc, ok := d.r.(*conInputReader)
+func (d *TerminalReader) streamData(ctx context.Context, readc chan terminalRead) error {
+	reader := d.r
+	if d.capturedReader != nil {
+		reader = d.capturedReader.CancelReader
+	}
+	cc, ok := reader.(*conInputReader)
 	if !ok {
 		d.logf("streamData: reader is not a conInputReader, falling back to default implementation")
 		return d.sendBytes(ctx, readc)
@@ -76,7 +80,14 @@ func (d *TerminalReader) streamData(ctx context.Context, readc chan []byte) erro
 			woke = true
 		}
 
+		var capture *InputCapture
+		if d.capturedReader != nil {
+			capture = d.capturedReader.capture.current()
+		}
 		records, err = readNConsoleInputs(cc.conin, uint32(len(records))) //nolint:gosec
+		if d.capturedReader != nil {
+			capture = d.capturedReader.capture.unchanged(capture)
+		}
 		if cc.isCanceled() {
 			return cancelreader.ErrCanceled
 		}
@@ -92,10 +103,11 @@ func (d *TerminalReader) streamData(ctx context.Context, readc chan []byte) erro
 		select {
 		case <-ctx.Done():
 			return nil
-		case readc <- buf.Bytes():
+		case readc <- terminalRead{data: buf.Bytes(), capture: capture}:
 		}
 
-		buf.Reset()
+		// Ownership of the backing bytes passed to the decoder.
+		buf = bytes.Buffer{}
 	}
 }
 

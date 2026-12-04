@@ -32,6 +32,8 @@ const DefaultEscTimeout = 50 * time.Millisecond
 type TerminalReader struct {
 	EventDecoder
 
+	capturedReader *capturedCancelReader
+
 	// MouseMode determines whether mouse events are enabled or not. This is a
 	// platform-specific feature and is only available on Windows. When this is
 	// true, the reader will be initialized to read mouse events using the
@@ -101,6 +103,7 @@ func NewTerminalReader(r io.Reader, termType string) *TerminalReader {
 		lookup:     true, // Use lookup table by default.
 	}
 	d.r = r
+	d.capturedReader, _ = r.(*capturedCancelReader)
 	if d.table == nil {
 		d.table = buildKeysTable(d.Legacy, d.term, d.UseTerminfo)
 	}
@@ -116,20 +119,29 @@ func NewTerminalReader(r io.Reader, termType string) *TerminalReader {
 // readBufSize is the size of the read buffer used to read input events at a time.
 const readBufSize = 4096
 
+type terminalRead struct {
+	data    []byte
+	capture *InputCapture
+}
+
 // sendBytes reads data from the reader and sends it to the provided channel.
 // It stops when an error occurs or when the context is closed.
-func (d *TerminalReader) sendBytes(ctx context.Context, readc chan []byte) error {
+func (d *TerminalReader) sendBytes(ctx context.Context, readc chan terminalRead) error {
 	for {
 		var readBuf [readBufSize]byte
 		n, err := d.r.Read(readBuf[:])
 		if err != nil {
 			return err //nolint:wrapcheck
 		}
+		var capture *InputCapture
+		if d.capturedReader != nil {
+			capture = d.capturedReader.capture.last
+		}
 
 		select {
 		case <-ctx.Done():
 			return nil
-		case readc <- readBuf[:n]:
+		case readc <- terminalRead{data: readBuf[:n], capture: capture}:
 		}
 	}
 }
@@ -138,8 +150,13 @@ func (d *TerminalReader) sendBytes(ctx context.Context, readc chan []byte) error
 // is closed or when an error occurs.
 func (d *TerminalReader) StreamEvents(ctx context.Context, eventc chan<- Event) error {
 	var buf bytes.Buffer
+	var spans inputSpans
+	var capture *inputSpans
+	if d.capturedReader != nil {
+		capture = &spans
+	}
 	errc := make(chan error, 1)
-	readc := make(chan []byte)
+	readc := make(chan terminalRead)
 	timeout := time.NewTimer(d.EscTimeout)
 	ttimeout := time.Now().Add(d.EscTimeout)
 
@@ -161,11 +178,11 @@ func (d *TerminalReader) StreamEvents(ctx context.Context, eventc chan<- Event) 
 	for {
 		select {
 		case <-ctx.Done():
-			d.sendEvents(eventc, buf.Bytes(), true)
+			d.sendEvents(eventc, buf.Bytes(), true, capture)
 			wg.Wait()
 			return nil
 		case err := <-errc:
-			d.sendEvents(eventc, buf.Bytes(), true)
+			d.sendEvents(eventc, buf.Bytes(), true, capture)
 			wg.Wait()
 			return err // return the first error encountered
 		case <-timeout.C:
@@ -176,7 +193,7 @@ func (d *TerminalReader) StreamEvents(ctx context.Context, eventc chan<- Event) 
 			timedout := time.Now().After(ttimeout)
 			if buf.Len() > 0 && timedout {
 				d.logf("timeout expired, processing buffer")
-				n = d.sendEvents(eventc, buf.Bytes(), true)
+				n = d.sendEvents(eventc, buf.Bytes(), true, capture)
 			}
 
 			if n > 0 {
@@ -197,10 +214,13 @@ func (d *TerminalReader) StreamEvents(ctx context.Context, eventc chan<- Event) 
 			}
 
 		case read := <-readc:
-			d.logf("input: %q", read)
-			buf.Write(read)
+			d.logf("input: %q", read.data)
+			buf.Write(read.data)
+			if capture != nil {
+				capture.add(len(read.data), read.capture)
+			}
 			ttimeout = time.Now().Add(d.EscTimeout)
-			n := d.sendEvents(eventc, buf.Bytes(), false)
+			n := d.sendEvents(eventc, buf.Bytes(), false, capture)
 			if !timeout.Stop() {
 				// drain the channel if it was already running
 				select {
@@ -228,8 +248,11 @@ func (d *TerminalReader) SetLogger(logger Logger) {
 	d.logger = logger
 }
 
-func (d *TerminalReader) sendEvents(eventc chan<- Event, buf []byte, expired bool) int {
-	n, events := d.eventScanner.scanEvents(buf, expired)
+func (d *TerminalReader) sendEvents(eventc chan<- Event, buf []byte, expired bool, capture *inputSpans) int {
+	n, events := d.eventScanner.scanCapturedEvents(buf, expired, capture)
+	if capture != nil && n > 0 {
+		capture.discard(n)
+	}
 	for _, event := range events {
 		eventc <- event
 	}
@@ -243,6 +266,7 @@ type eventScanner struct {
 	utf16Half   [2]bool    // 0 key up, 1 key down
 	utf16Buf    [2][2]rune // 0 key up, 1 key down
 	graphemeBuf [2][]rune  // 0 key up, 1 key down
+	lastCapture *InputCapture
 	paste       []byte
 	table       map[string]Key
 	lookup      bool
@@ -264,20 +288,46 @@ func (d *eventScanner) logf(format string, v ...interface{}) {
 	logf(d.logger, format, v...)
 }
 
-func (d *eventScanner) scanEvents(buf []byte, expired bool) (total int, events []Event) {
+func (d *eventScanner) scanEvents(buf []byte, expired bool) (int, []Event) {
+	return d.scanCapturedEvents(buf, expired, nil)
+}
+
+func (d *eventScanner) scanCapturedEvents(buf []byte, expired bool, capture *inputSpans) (total int, events []Event) {
 	if len(buf) == 0 {
 		return 0, nil
 	}
 
+	var batchContext *InputCapture
+	if capture != nil {
+		batchContext = capture.context(0, len(buf))
+		if batchContext == nil || batchContext != d.lastCapture {
+			d.utf16Half = [2]bool{}
+		}
+		d.lastCapture = batchContext
+	}
 	var dn int
 	d.logf("processing buf %d %q", len(buf), buf)
 	dn, buf = d.deserializeWin32Input(buf)
 	total += dn
+	emit := func(event Event, length int) {
+		if capture != nil {
+			switch event.(type) {
+			case KeyPressEvent, MouseClickEvent:
+				context := batchContext
+				if dn == 0 {
+					context = capture.context(total, length)
+				}
+				event = CapturedInput{Event: event, Capture: context}
+			}
+		}
+		events = append(events, event)
+	}
 
 	// Lookup table first
 	if d.lookup && len(buf) > 2 && buf[0] == ansi.ESC {
 		if k, ok := d.table[string(buf)]; ok {
-			return len(buf), []Event{KeyPressEvent(k)}
+			emit(KeyPressEvent(k), len(buf))
+			return len(buf), events
 		}
 	}
 
@@ -345,7 +395,7 @@ func (d *eventScanner) scanEvents(buf []byte, expired bool) (total int, events [
 			}
 
 			if k, ok := d.table[string(buf[:n])]; ok {
-				events = append(events, KeyPressEvent(k))
+				emit(KeyPressEvent(k), n)
 				return total + n, events
 			}
 
@@ -373,10 +423,12 @@ func (d *eventScanner) scanEvents(buf []byte, expired bool) (total int, events [
 
 			if m, ok := event.(MultiEvent); ok {
 				// If the event is a MultiEvent, append all events to the queue.
-				events = append(events, m...)
+				for _, event := range m {
+					emit(event, n)
+				}
 			} else {
 				// Otherwise, just append the event to the queue.
-				events = append(events, event)
+				emit(event, n)
 			}
 		}
 
