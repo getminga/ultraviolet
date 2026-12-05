@@ -263,14 +263,15 @@ func (d *TerminalReader) sendEvents(eventc chan<- Event, buf []byte, expired boo
 type eventScanner struct {
 	EventDecoder
 
-	utf16Half   [2]bool    // 0 key up, 1 key down
-	utf16Buf    [2][2]rune // 0 key up, 1 key down
-	graphemeBuf [2][]rune  // 0 key up, 1 key down
-	lastCapture *InputCapture
-	paste       []byte
-	table       map[string]Key
-	lookup      bool
-	logger      Logger
+	utf16Half    [2]bool    // 0 key up, 1 key down
+	utf16Buf     [2][2]rune // 0 key up, 1 key down
+	graphemeBuf  [2][]rune  // 0 key up, 1 key down
+	lastCapture  *InputCapture
+	paste        []byte
+	pasteCapture *InputCapture
+	table        map[string]Key
+	lookup       bool
+	logger       Logger
 }
 
 // newEventScanner creates a new event scanner.
@@ -309,15 +310,17 @@ func (d *eventScanner) scanCapturedEvents(buf []byte, expired bool, capture *inp
 	d.logf("processing buf %d %q", len(buf), buf)
 	dn, buf = d.deserializeWin32Input(buf)
 	total += dn
+	eventCapture := func(length int) *InputCapture {
+		if capture == nil || dn != 0 {
+			return batchContext
+		}
+		return capture.context(total, length)
+	}
 	emit := func(event Event, length int) {
 		if capture != nil {
 			switch event.(type) {
 			case KeyPressEvent, MouseClickEvent:
-				context := batchContext
-				if dn == 0 {
-					context = capture.context(total, length)
-				}
-				event = CapturedInput{Event: event, Capture: context}
+				event = CapturedInput{Event: event, Capture: eventCapture(length)}
 			}
 		}
 		events = append(events, event)
@@ -402,6 +405,7 @@ func (d *eventScanner) scanCapturedEvents(buf []byte, expired bool, capture *inp
 			events = append(events, event)
 		case PasteStartEvent:
 			d.paste = []byte{} // reset the paste buffer
+			d.pasteCapture = eventCapture(n)
 		case PasteEndEvent:
 			var paste []rune
 			for len(d.paste) > 0 {
@@ -412,7 +416,12 @@ func (d *eventScanner) scanCapturedEvents(buf []byte, expired bool, capture *inp
 				d.paste = d.paste[w:]
 			}
 			d.paste = nil // reset the paste buffer
-			events = append(events, PasteEvent{string(paste)})
+			var completed Event = PasteEvent{string(paste)}
+			if capture != nil {
+				completed = CapturedInput{Event: completed, Capture: d.pasteCapture}
+			}
+			d.pasteCapture = nil
+			events = append(events, completed)
 		}
 
 		if !isUnknown && event != nil {

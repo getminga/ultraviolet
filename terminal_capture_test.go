@@ -80,6 +80,31 @@ func TestTerminalReadCaptureRejectsAViewChangeInsideTheRead(t *testing.T) {
 	}
 }
 
+func TestTerminalReadCaptureBindsBracketedPasteToItsStart(t *testing.T) {
+	r1, r2 := &InputCapture{Value: 1}, &InputCapture{Value: 2}
+	tty, events, captures, current := captureTestReader(t, r1, nil)
+
+	captureTestWrite(t, tty, captures, "\x1b[200~y", r1)
+	if _, ok := captureTestEvent(t, events).(PasteStartEvent); !ok {
+		t.Fatal("terminal did not start bracketed paste")
+	}
+	current.Store(r2)
+	captureTestWrite(t, tty, captures, "\u0301\x1b[201~", r2)
+	if got := captureTestReceive(t, events); got.Capture != r1 || got.Event.(PasteEvent).Content != "y\u0301" {
+		t.Fatalf("completed paste did not retain its start context and exact text: %+v", got)
+	}
+	if _, ok := captureTestEvent(t, events).(PasteEndEvent); !ok {
+		t.Fatal("terminal did not end bracketed paste")
+	}
+
+	captureTestWrite(t, tty, captures, "\x1b[200~fresh\x1b[201~", r2)
+	captureTestEvent(t, events) // paste start
+	if got := captureTestReceive(t, events); got.Capture != r2 || got.Event.(PasteEvent).Content != "fresh" {
+		t.Fatalf("fresh paste did not use the new context: %+v", got)
+	}
+	captureTestEvent(t, events) // paste end
+}
+
 type captureTestFile struct {
 	*os.File
 	afterRead func()
@@ -157,11 +182,16 @@ func assertCaptureSample(t *testing.T, captures <-chan *InputCapture, want *Inpu
 
 func captureTestReceive(t *testing.T, events <-chan Event) CapturedInput {
 	t.Helper()
+	return captureTestEvent(t, events).(CapturedInput)
+}
+
+func captureTestEvent(t *testing.T, events <-chan Event) Event {
+	t.Helper()
 	select {
 	case event := <-events:
-		return event.(CapturedInput)
+		return event
 	case <-time.After(time.Second):
 		t.Fatal("terminal did not decode input")
-		return CapturedInput{}
+		return nil
 	}
 }
