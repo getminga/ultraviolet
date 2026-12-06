@@ -11,7 +11,7 @@ type InputCapture struct {
 	Value any
 }
 
-// CapturedInput carries presentation context for a key press, mouse click or the start of a bracketed paste. A nil Capture means that context was unresolved.
+// CapturedInput carries presentation context for a key or mouse event, or for the start of a bracketed paste. A nil Capture means that context was unresolved.
 type CapturedInput struct {
 	Event   Event
 	Capture *InputCapture
