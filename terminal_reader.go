@@ -319,7 +319,7 @@ func (d *eventScanner) scanCapturedEvents(buf []byte, expired bool, capture *inp
 	emit := func(event Event, length int) {
 		if capture != nil {
 			switch event.(type) {
-			case KeyPressEvent, MouseClickEvent:
+			case KeyEvent, MouseEvent:
 				event = CapturedInput{Event: event, Capture: eventCapture(length)}
 			}
 		}
